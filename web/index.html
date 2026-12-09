@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Infrastructure Status</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-200 antialiased">
+<div class="mx-auto max-w-5xl px-4 py-8 space-y-6">
+
+  <header class="flex items-center justify-between">
+    <div>
+      <h1 class="text-2xl font-semibold tracking-tight">Infrastructure Status</h1>
+      <p class="text-sm text-slate-400">Lightweight Infrastructure &amp; API Health Monitor</p>
+    </div>
+    <div class="flex items-center gap-2 text-xs text-slate-400">
+      <span id="liveDot" class="h-2 w-2 rounded-full bg-slate-500"></span><span id="liveText">connecting…</span>
+    </div>
+  </header>
+
+  <div id="banner" class="rounded-xl border border-slate-800 bg-slate-900 px-5 py-4 text-lg font-medium">Loading…</div>
+
+  <section>
+    <h2 class="mb-3 text-sm font-semibold uppercase tracking-wider text-slate-400">Services</h2>
+    <div id="services" class="space-y-3"></div>
+  </section>
+
+  <section class="rounded-xl border border-slate-800 bg-slate-900 p-5">
+    <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-400">Latency — <span id="chartTitle" class="normal-case text-slate-200">—</span></h2>
+      <select id="range" class="rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-sm">
+        <option value="1">Last 1 hour</option>
+        <option value="6">Last 6 hours</option>
+        <option value="24">Last 24 hours</option>
+      </select>
+    </div>
+    <div class="h-64"><canvas id="chart"></canvas></div>
+  </section>
+
+  <section>
+    <h2 class="mb-3 text-sm font-semibold uppercase tracking-wider text-slate-400">Incidents</h2>
+    <div id="incidents" class="space-y-2"></div>
+  </section>
+
+  <section class="rounded-xl border border-slate-800 bg-slate-900 p-5">
+    <h2 class="mb-3 text-sm font-semibold uppercase tracking-wider text-slate-400">Add a monitor</h2>
+    <form id="addForm" class="grid grid-cols-1 gap-3 sm:grid-cols-6">
+      <input id="fName" placeholder="Name (optional)" class="rounded-md border border-slate-700 bg-slate-800 px-3 py-2 text-sm sm:col-span-2">
+      <input id="fUrl" placeholder="https://example.com/health" required class="rounded-md border border-slate-700 bg-slate-800 px-3 py-2 text-sm sm:col-span-3">
+      <select id="fMethod" class="rounded-md border border-slate-700 bg-slate-800 px-3 py-2 text-sm"><option>GET</option><option>HEAD</option><option>POST</option></select>
+      <input id="fInterval" type="number" min="5" value="10" title="Interval (seconds)" class="rounded-md border border-slate-700 bg-slate-800 px-3 py-2 text-sm">
+      <input id="fTimeout" type="number" min="100" value="3000" title="Timeout (ms)" class="rounded-md border border-slate-700 bg-slate-800 px-3 py-2 text-sm">
+      <input id="fExpected" type="number" value="200" title="Expected status" class="rounded-md border border-slate-700 bg-slate-800 px-3 py-2 text-sm">
+      <button class="rounded-md bg-sky-600 px-4 py-2 text-sm font-medium hover:bg-sky-500 sm:col-span-3">Start monitoring</button>
+      <p id="formErr" class="self-center text-sm text-red-400 sm:col-span-3"></p>
+    </form>
+    <p class="mt-2 text-xs text-slate-500">Interval (s) · Timeout (ms) · Expected HTTP status</p>
+  </section>
+</div>
+
+<script>
+const state = { monitors: [], incidents: [], selected: null };
+let chart, token = localStorage.getItem('adminToken') || '';
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const hours = () => +$('range').value;
+const fmtTime = iso => new Date(iso).toLocaleTimeString([], hours() > 6 ? {hour:'2-digit',minute:'2-digit'} : {hour:'2-digit',minute:'2-digit',second:'2-digit'});
+
+async function api(path, opts = {}) {
+  const build = () => ({ ...opts, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) } });
+  let res = await fetch(path, build());
+  if (res.status === 401) {
+    const t = prompt('Admin token required:');
+    if (t) { token = t; localStorage.setItem('adminToken', t); res = await fetch(path, build()); }
+  }
+  if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
+  return res.status === 204 ? null : res.json();
+}
+
+/* ---------- rendering ---------- */
+function barColor(m, l) {
+  if (!l.isUp) return 'bg-red-500';
+  if (l.responseTimeMs > Math.max(m.stats.p95LatencyMs, 200)) return 'bg-amber-400';
+  return 'bg-emerald-500';
+}
+
+function renderBanner() {
+  const el = $('banner');
+  const down = state.monitors.filter(m => m.last && !m.last.isUp);
+  const warn = state.incidents.some(i => !i.isResolved) ||
+    state.monitors.some(m => m.last && m.last.sslDaysRemaining >= 0 && m.last.sslDaysRemaining < 15);
+  let cls, txt;
+  if (!state.monitors.length) { cls = 'border-slate-800 bg-slate-900 text-slate-300'; txt = 'No monitors configured'; }
+  else if (down.length) { cls = 'border-red-800 bg-red-950 text-red-300'; txt = `🔴 ${down.length} service${down.length > 1 ? 's' : ''} down: ${down.map(m => m.name).join(', ')}`; }
+  else if (warn) { cls = 'border-amber-800 bg-amber-950 text-amber-300'; txt = '🟡 Partial degradation — see incidents below'; }
+  else { cls = 'border-emerald-800 bg-emerald-950 text-emerald-300'; txt = '🟢 All Systems Operational'; }
+  el.className = `rounded-xl border px-5 py-4 text-lg font-medium ${cls}`;
+  el.textContent = txt;
+}
+
+function renderServices() {
+  $('services').innerHTML = state.monitors.map(m => {
+    const l = m.last;
+    let label = 'Pending', dot = 'bg-slate-500', txt = 'text-slate-400';
+    if (l && !l.isUp) { label = 'Down'; dot = 'bg-red-500'; txt = 'text-red-400'; }
+    else if (l && l.sslDaysRemaining >= 0 && l.sslDaysRemaining < 15) { label = 'Degraded'; dot = 'bg-amber-400'; txt = 'text-amber-300'; }
+    else if (l) { label = 'Operational'; dot = 'bg-emerald-500'; txt = 'text-emerald-400'; }
+    const recent = m.recent || [];
+    const bars = '<div class="h-7 w-1.5 rounded-sm bg-slate-700"></div>'.repeat(Math.max(0, 30 - recent.length)) +
+      recent.map(r => `<div class="h-7 w-1.5 rounded-sm ${barColor(m, r)}" title="${esc(new Date(r.checkedAt).toLocaleTimeString())} · ${r.isUp ? r.responseTimeMs + ' ms' : esc(r.errorMessage)}"></div>`).join('');
+    const uptime = m.stats.totalChecks ? m.stats.uptimePct.toFixed(2) + '%' : '—';
+    const lat = l ? (l.isUp ? l.responseTimeMs + ' ms' : '—') : '—';
+    const ssl = l && l.sslDaysRemaining >= 0 ? l.sslDaysRemaining + ' d' : 'n/a';
+    const sslCls = l && l.sslDaysRemaining >= 0 && l.sslDaysRemaining < 15 ? 'text-amber-300' : '';
+    const sel = m.id === state.selected ? 'border-sky-600' : 'border-slate-800 hover:border-slate-700';
+    return `<div data-id="${m.id}" data-action="select" class="cursor-pointer rounded-xl border ${sel} bg-slate-900 p-4 transition">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2"><span class="h-2.5 w-2.5 rounded-full ${dot}"></span><span class="font-medium">${esc(m.name)}</span><span class="text-xs ${txt}">${label}</span></div>
+          <div class="truncate text-xs text-slate-500">${esc(m.method)} ${esc(m.url)} · every ${m.intervalSeconds}s</div>
+        </div>
+        <div class="flex items-center gap-2">
+          <button data-action="ping" data-id="${m.id}" class="rounded-md border border-slate-700 px-2 py-1 text-xs hover:bg-slate-800">Ping now</button>
+          <button data-action="delete" data-id="${m.id}" class="rounded-md border border-slate-700 px-2 py-1 text-xs text-red-400 hover:bg-slate-800">Delete</button>
+        </div>
+      </div>
+      <div class="mt-3 flex items-center gap-[3px] overflow-hidden">${bars}</div>
+      <div class="mt-3 grid grid-cols-4 gap-2 text-sm">
+        <div><div class="text-xs text-slate-500">Uptime 24h</div>${uptime}</div>
+        <div><div class="text-xs text-slate-500">Latency</div>${lat}</div>
+        <div><div class="text-xs text-slate-500">P95 24h</div>${m.stats.totalChecks ? Math.round(m.stats.p95LatencyMs) + ' ms' : '—'}</div>
+        <div><div class="text-xs text-slate-500">SSL expiry</div><span class="${sslCls}">${ssl}</span></div>
+      </div>
+    </div>`;
+  }).join('') || '<p class="text-sm text-slate-500">Nothing here yet — add a monitor below.</p>';
+}
+
+function renderIncidents() {
+  $('incidents').innerHTML = state.incidents.map(i => {
+    const sev = i.severity === 'CRITICAL' ? 'bg-red-900 text-red-200' : 'bg-amber-900 text-amber-200';
+    const status = i.isResolved ? `<span class="text-emerald-400">resolved ${esc(new Date(i.resolvedAt).toLocaleString())}</span>` : '<span class="font-medium text-red-400">ongoing</span>';
+    return `<div class="rounded-lg border border-slate-800 bg-slate-900 px-4 py-3 text-sm">
+      <div class="flex flex-wrap items-center gap-2"><span class="rounded px-1.5 py-0.5 text-xs font-medium ${sev}">${esc(i.severity)}</span>
+      <span class="font-medium">${esc(i.monitorName)}</span><span class="text-xs text-slate-500">${esc(new Date(i.triggeredAt).toLocaleString())}</span><span class="ml-auto text-xs">${status}</span></div>
+      <div class="mt-1 text-slate-300">${esc(i.message)}</div></div>`;
+  }).join('') || '<p class="text-sm text-slate-500">No incidents 🎉</p>';
+}
+
+function renderAll() { renderBanner(); renderServices(); renderIncidents(); }
+
+/* ---------- chart ---------- */
+function initChart() {
+  chart = new Chart($('chart'), {
+    type: 'line',
+    data: { labels: [], datasets: [
+      { label: 'Latency (ms)', data: [], borderColor: '#38bdf8', backgroundColor: 'rgba(56,189,248,.12)', fill: true, tension: .25, pointRadius: 0, borderWidth: 2 },
+      { label: 'Down', data: [], showLine: false, borderColor: '#ef4444', backgroundColor: '#ef4444', pointRadius: 4 },
+    ]},
+    options: { animation: false, responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
+      scales: { x: { ticks: { color: '#64748b', maxTicksLimit: 8 }, grid: { color: '#1e293b' } },
+                y: { beginAtZero: true, ticks: { color: '#64748b' }, grid: { color: '#1e293b' } } },
+      plugins: { legend: { labels: { color: '#94a3b8' } } } },
+  });
+}
+
+async function loadChart() {
+  const m = state.monitors.find(x => x.id === state.selected);
+  $('chartTitle').textContent = m ? m.name : '—';
+  if (!m) { chart.data.labels = []; chart.data.datasets.forEach(d => d.data = []); chart.update('none'); return; }
+  const r = await api(`/api/monitors/${m.id}/metrics?hours=${hours()}&points=300`);
+  chart.data.labels = r.points.map(p => fmtTime(p.t));
+  chart.data.datasets[0].data = r.points.map(p => p.latencyMs);
+  chart.data.datasets[1].data = r.points.map(p => p.isUp ? null : 0);
+  chart.update('none');
+}
+
+function pushLive(check) {
+  const l = chart.data.labels, d = chart.data.datasets;
+  l.push(fmtTime(check.checkedAt));
+  d[0].data.push(check.isUp ? check.responseTimeMs : null);
+  d[1].data.push(check.isUp ? null : 0);
+  if (l.length > 600) { l.shift(); d[0].data.shift(); d[1].data.shift(); }
+  chart.update('none');
+}
+
+/* ---------- data + realtime ---------- */
+async function load() {
+  [state.monitors, state.incidents] = await Promise.all([api('/api/monitors'), api('/api/incidents?limit=30')]);
+  if (!state.monitors.some(m => m.id === state.selected)) state.selected = state.monitors[0]?.id ?? null;
+  renderAll();
+  await loadChart();
+}
+
+function onEvent(ev) {
+  if (ev.type === 'check') {
+    const m = state.monitors.find(x => x.id === ev.monitorId);
+    if (!m) return load();
+    m.last = ev.check; if (ev.stats) m.stats = ev.stats;
+    m.recent.push(ev.check); if (m.recent.length > 30) m.recent.shift();
+    if (ev.monitorId === state.selected) pushLive(ev.check);
+    renderBanner(); renderServices();
+  } else if (ev.type === 'incident') {
+    api('/api/incidents?limit=30').then(l => { state.incidents = l; renderBanner(); renderIncidents(); });
+  } else if (ev.type === 'monitors_changed') {
+    load();
+  }
+}
+
+function connect() {
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws.onopen = () => { $('liveDot').className = 'h-2 w-2 rounded-full bg-emerald-500'; $('liveText').textContent = 'live'; load().catch(console.error); };
+  ws.onclose = () => { $('liveDot').className = 'h-2 w-2 rounded-full bg-red-500'; $('liveText').textContent = 'reconnecting…'; setTimeout(connect, 2000); };
+  ws.onmessage = e => onEvent(JSON.parse(e.data));
+}
+
+/* ---------- interactions ---------- */
+$('services').addEventListener('click', async e => {
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+  const id = +btn.dataset.id || +btn.closest('[data-id]')?.dataset.id;
+  try {
+    if (btn.dataset.action === 'ping') { btn.disabled = true; btn.textContent = '…'; await api(`/api/monitors/${id}/ping`, { method: 'POST' }); btn.disabled = false; btn.textContent = 'Ping now'; }
+    else if (btn.dataset.action === 'delete') { if (confirm('Delete this monitor and its history?')) await api(`/api/monitors/${id}`, { method: 'DELETE' }); }
+    else if (btn.dataset.action === 'select') { state.selected = id; renderServices(); await loadChart(); }
+  } catch (err) { alert(err.message); load(); }
+});
+$('range').addEventListener('change', loadChart);
+$('addForm').addEventListener('submit', async e => {
+  e.preventDefault(); $('formErr').textContent = '';
+  try {
+    await api('/api/monitors', { method: 'POST', body: JSON.stringify({
+      name: $('fName').value, url: $('fUrl').value, method: $('fMethod').value,
+      intervalSeconds: +$('fInterval').value, timeoutMs: +$('fTimeout').value, expectedStatus: +$('fExpected').value }) });
+    $('fName').value = ''; $('fUrl').value = '';
+  } catch (err) { $('formErr').textContent = err.message; }
+});
+
+initChart();
+connect();
+</script>
+</body>
+</html>
