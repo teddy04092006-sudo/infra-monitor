@@ -182,3 +182,10 @@ Lần đầu khởi động, hệ thống tự nạp 8 endpoint mẫu và dữ l
 `TELEGRAM_CHAT_ID` hoặc `DISCORD_WEBHOOK_URL` để nhận cảnh báo; nếu không, cảnh báo vẫn được in ra console
 và lưu vào CSDL. Chạy không Docker: `go mod tidy && go run ./cmd/monitor` (cần Go 1.22+ và internet cho lần
 tải thư viện đầu tiên).
+
+## Architecture Overview
+
+`infra-monitor` is a single-binary **Go** uptime and TLS monitoring service:
+- **Scheduler & Worker Pool (`cmd/`, `internal/`)**: Spawns bounded concurrent goroutines for HTTP/TLS health checks.
+- **Storage & Anomaly Detection**: Persists time-series metrics in SQLite and computes 24h uptime, mean latency, and P95 latency with anti-flapping alert rules.
+- **Real-Time UI (`web/`)**: Serves an embedded WebSocket dashboard and public status page.
