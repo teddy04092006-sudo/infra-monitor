@@ -189,3 +189,15 @@ tải thư viện đầu tiên).
 - **Scheduler & Worker Pool (`cmd/`, `internal/`)**: Spawns bounded concurrent goroutines for HTTP/TLS health checks.
 - **Storage & Anomaly Detection**: Persists time-series metrics in SQLite and computes 24h uptime, mean latency, and P95 latency with anti-flapping alert rules.
 - **Real-Time UI (`web/`)**: Serves an embedded WebSocket dashboard and public status page.
+
+## Local Setup & Verification
+
+```bash
+# Option 1: Docker Compose
+docker-compose up -d --build
+
+# Option 2: Go CLI
+go mod download
+go test ./...
+go run ./cmd/...
+```
