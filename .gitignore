@@ -3,3 +3,11 @@
 *.db-wal
 /data/
 /monitor
+
+# Go binaries, SQLite databases & local files
+*.exe
+*.db
+*.sqlite
+*.log
+.env
+.DS_Store
